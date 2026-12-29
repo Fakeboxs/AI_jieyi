@@ -1,4 +1,5 @@
 mod capture;
+mod log;
 mod config;
 mod local;
 mod models;
@@ -160,6 +161,13 @@ fn export_markdown(state: State<'_, AppState>, id: String, path: String) -> Resu
     std::fs::write(&path, body).map_err(|e| format!("写入失败：{e}"))
 }
 
+/// Frontend debug channel: release builds have no devtools, so the overlay
+/// reports what it sees into the same log file used for support.
+#[tauri::command]
+fn ui_log(msg: String) {
+    dlog!("[ui] {msg}");
+}
+
 // ---------------------------------------------------------------- capture flow
 
 #[tauri::command]
@@ -174,6 +182,7 @@ fn get_shot(state: State<'_, AppState>) -> Result<Option<ShotInfo>, String> {
         height: shot.image.height(),
         scale: shot.scale,
         last_region: *state.last_region.lock().unwrap(),
+        pointer: capture::pointer_in(shot.monitor, shot.scale),
     }))
 }
 
@@ -210,6 +219,7 @@ async fn translate_regions(
     state: State<'_, AppState>,
     rects: Vec<RectF>,
 ) -> Result<(), String> {
+    dlog!("translate_regions called with {} rect(s)", rects.len());
     if rects.is_empty() {
         return Err("没有选区".into());
     }
@@ -716,6 +726,7 @@ fn apply_hotkeys(app: &AppHandle, cfg: &Config) -> Result<(), String> {
     }
     status.repeat_ok = true;
 
+    dlog!("hotkeys registered ok: {}", status.capture);
     publish_hotkeys(app, status);
     Ok(())
 }
@@ -776,6 +787,97 @@ fn result_target(cfg: &Config) -> &'static str {
     }
 }
 
+/// Windows only hands the keyboard to a freshly shown window if the process owns
+/// the foreground right. A global hotkey grants that, but the grant expires fast,
+/// so retry a few times instead of ending up with an overlay nobody can type in
+/// (Enter/Esc silently dead).
+fn grab_focus(app: &AppHandle, label: &'static str) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for attempt in 0..6 {
+            if let Some(w) = app.get_webview_window(label) {
+                let _ = w.set_focus();
+                #[cfg(windows)]
+                force_foreground(&w);
+                if w.is_focused().unwrap_or(false) {
+                    dlog!("focus granted on {label} (attempt {attempt})");
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(70));
+        }
+        dlog!("focus NOT granted on {label}");
+    });
+}
+
+#[cfg(windows)]
+fn force_foreground(win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetWindow, GetWindowThreadProcessId, SetForegroundWindow, GW_CHILD,
+    };
+    let Ok(h) = win.hwnd() else { return };
+    let top = h.0 as *mut core::ffi::c_void;
+    unsafe {
+        let target_tid = GetWindowThreadProcessId(top, std::ptr::null_mut());
+        let cur_tid = GetCurrentThreadId();
+        // SetFocus only works inside the calling thread's input queue, so borrow the
+        // target's queue first. Without this the overlay is on screen but gets no
+        // keyboard: Enter/Esc look broken.
+        let attached = target_tid != 0 && target_tid != cur_tid;
+        if attached {
+            AttachThreadInput(cur_tid, target_tid, 1);
+        }
+        BringWindowToTop(top);
+        SetForegroundWindow(top);
+        // WebView2 lives in a child HWND; focus the deepest one we can find.
+        let mut target = top;
+        let mut cur = GetWindow(top, GW_CHILD);
+        let mut guard = 0;
+        while !cur.is_null() && guard < 6 {
+            target = cur;
+            let next = GetWindow(cur, GW_CHILD);
+            if next.is_null() {
+                break;
+            }
+            cur = next;
+            guard += 1;
+        }
+        SetFocus(target);
+        if attached {
+            AttachThreadInput(cur_tid, target_tid, 0);
+        }
+    }
+}
+
+/// A window that is technically "shown" but sits outside every monitor looks
+/// exactly like a crash. Pull it back to the primary monitor's centre.
+fn rescue_on_screen(win: &tauri::WebviewWindow) {
+    use tauri::PhysicalPosition;
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+        return;
+    };
+    let Ok(mons) = win.available_monitors() else { return };
+    let overlaps = mons.iter().any(|m| {
+        let mp = m.position();
+        let ms = m.size();
+        let ox = (pos.x + size.width as i32).min(mp.x + ms.width as i32) - pos.x.max(mp.x);
+        let oy = (pos.y + size.height as i32).min(mp.y + ms.height as i32) - pos.y.max(mp.y);
+        ox > 160 && oy > 100
+    });
+    if overlaps {
+        return;
+    }
+    if let Some(m) = win.primary_monitor().ok().flatten() {
+        let mp = m.position();
+        let ms = m.size();
+        let x = mp.x + (ms.width as i32 - size.width as i32) / 2;
+        let y = mp.y + (ms.height as i32 - size.height as i32) / 2;
+        let _ = win.set_position(PhysicalPosition::new(x.max(mp.x), y.max(mp.y)));
+    }
+}
+
 /// Narrow always-on-top window that sits next to the selection, so a hotkey
 /// translation never has to pull the whole main window in front of the user.
 fn show_popup(app: &AppHandle, anchor: [f64; 4], bounds: [f64; 4]) -> Result<(), String> {
@@ -796,12 +898,21 @@ fn show_popup(app: &AppHandle, anchor: [f64; 4], bounds: [f64; 4]) -> Result<(),
     y = y.max(bounds[1] + 8.0);
 
     if let Some(win) = app.get_webview_window("popup") {
-        let _ = win.set_size(tauri::LogicalSize::new(W, h));
-        let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+        let r1 = win.set_size(tauri::LogicalSize::new(W, h));
+        let r2 = win.set_position(tauri::LogicalPosition::new(x, y));
         let _ = win.unminimize();
-        let _ = win.show();
+        let r3 = win.show();
         let _ = win.set_focus();
         let _ = win.emit("popup:reset", ());
+        rescue_on_screen(&win);
+        grab_focus(app, "popup");
+        dlog!(
+            "popup reuse at {x:.0},{y:.0} {W:.0}x{h:.0} size={:?} pos={:?} show={:?} vis={:?}",
+            r1.err(),
+            r2.err(),
+            r3.err(),
+            win.is_visible().ok()
+        );
         return Ok(());
     }
 
@@ -827,40 +938,87 @@ fn show_popup(app: &AppHandle, anchor: [f64; 4], bounds: [f64; 4]) -> Result<(),
             let _ = handle.hide();
         }
     });
+    rescue_on_screen(&win);
+    grab_focus(app, "popup");
+    dlog!(
+        "popup created at {x:.0},{y:.0} {W:.0}x{h:.0} vis={:?} pos={:?}",
+        win.is_visible().ok(),
+        win.outer_position().ok()
+    );
     Ok(())
 }
 
-fn show_overlay(app: &AppHandle, monitor: capture::Rect, scale: f64) -> Result<(), String> {
-    let s = if scale > 0.0 { scale } else { 1.0 };
-    let x = monitor.x as f64 / s;
-    let y = monitor.y as f64 / s;
-    let w = monitor.width as f64 / s;
-    let h = monitor.height as f64 / s;
+fn show_overlay(app: &AppHandle, monitor: capture::Rect, _scale: f64) -> Result<(), String> {
+    use tauri::{PhysicalPosition, PhysicalSize};
+    // Everything here is PHYSICAL pixels. Converting to logical units with one
+    // monitor's scale factor is wrong on mixed-DPI desks: the window lands at the
+    // wrong place (often fully off-screen), which looks exactly like "screenshot
+    // does nothing".
+    if monitor.width <= 0 || monitor.height <= 0 {
+        return Err("没有取到屏幕尺寸，截图取消".into());
+    }
+    // `s` is only used for the initial (pre-correction) placement above.
+    let s = if _scale > 0.0 { _scale } else { 1.0 };
+    let pos = PhysicalPosition::new(monitor.x, monitor.y);
+    let size = PhysicalSize::new(monitor.width as u32, monitor.height as u32);
 
     // Reuse the overlay after the first shot: closing is asynchronous in Tauri, so
     // recreating it immediately collides on the window label.
     if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.set_size(tauri::LogicalSize::new(w, h));
-        let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+        let _ = win.set_size(size);
+        let _ = win.set_position(pos);
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
         let _ = win.emit("shot:refresh", ());
+        rescue_on_screen(&win);
+        grab_focus(app, "overlay");
+        let vis = win.is_visible().unwrap_or(false);
+        dlog!("overlay reuse vis={vis} pos={:?} size={:?}", win.outer_position().ok(), win.outer_size().ok());
+        if !vis {
+            return Err("选区窗口没能显示出来（可能被系统或其它全屏程序挡住）".into());
+        }
         return Ok(());
     }
 
-    tauri::WebviewWindowBuilder::new(app, "overlay", tauri::WebviewUrl::App("overlay.html".into()))
-        .title("选择翻译区域")
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .shadow(false)
-        .position(x, y)
-        .inner_size(w, h)
-        .focused(true)
-        .build()
-        .map_err(|e| format!("打开选区窗口失败：{e}"))?;
+    let win = tauri::WebviewWindowBuilder::new(
+        app,
+        "overlay",
+        tauri::WebviewUrl::App("overlay.html".into()),
+    )
+    .title("选择翻译区域")
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    // Created visible on purpose: a window born hidden never gets the keyboard
+    // in WebView2 (Enter/Esc silently dead), and re-granting focus afterwards is
+    // not reliable. Geometry is corrected to exact physical pixels right below.
+    .focused(true)
+    .position(monitor.x as f64 / s, monitor.y as f64 / s)
+    .inner_size(monitor.width as f64 / s, monitor.height as f64 / s)
+    .build()
+    .map_err(|e| format!("打开选区窗口失败：{e}"))?;
+
+    // Size/position AFTER creation, in physical pixels, then reveal.
+    win.set_size(size).map_err(|e| format!("设置选区窗口大小失败：{e}"))?;
+    win.set_position(pos).map_err(|e| format!("设置选区窗口位置失败：{e}"))?;
+    win.show().map_err(|e| format!("显示选区窗口失败：{e}"))?;
+    let _ = win.set_focus();
+    win.set_always_on_top(true).ok();
+    rescue_on_screen(&win);
+    grab_focus(app, "overlay");
+    dlog!(
+        "overlay created target={}x{}+{}+{} vis={:?} pos={:?} size={:?}",
+        monitor.width,
+        monitor.height,
+        monitor.x,
+        monitor.y,
+        win.is_visible().ok(),
+        win.outer_position().ok(),
+        win.outer_size().ok()
+    );
     Ok(())
 }
 
@@ -974,12 +1132,12 @@ async fn execute(
         }),
     );
 
-    if cfg.stream {
+    let result = if cfg.stream {
         let handle = app.clone();
         let stream_id = id.to_string();
         let thought_handle = handle.clone();
         let thought_id = id.to_string();
-        let result = providers::translate_stream(
+        providers::translate_stream(
             client,
             cfg,
             &b64s,
@@ -1005,13 +1163,73 @@ async fn execute(
                 );
             },
         )
-        .await;
-        finish_run(app, &result);
-        result
+        .await
     } else {
-        let result = providers::translate(client, cfg, &b64s, mime, user_text.as_deref()).await;
-        finish_run(app, &result);
-        result
+        providers::translate(client, cfg, &b64s, mime, user_text.as_deref()).await
+    };
+    if let Ok(t) = &result {
+        if let Some(n) = t.clamped_max_tokens {
+            persist_max_tokens(app, n);
+        }
+    }
+    // A text-only model (qwen-plus, deepseek-chat …) silently drops image parts and
+    // answers "请提供图片". Storing that as a translation is worse than an error.
+    let result = match result {
+        Ok(t) if !user_text.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            && looks_like_no_image(&t.text) =>
+        {
+            Err(format!(
+                "当前模型「{}」看不到图片（纯文本模型），所以只回了一句“{}”。\n截图翻译请换支持视觉的模型，例如 qwen3-vl-plus / qwen3.8-flash / qwen3.5-35b-a3b；\n纯文本翻译请在主界面「文本」页粘贴内容。",
+                display_model,
+                t.text.trim().chars().take(40).collect::<String>()
+            ))
+        }
+        other => other,
+    };
+    finish_run(app, &result);
+    result
+}
+
+/// Heuristic: did the model answer "I don't see any image" instead of translating?
+fn looks_like_no_image(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.chars().count() > 120 {
+        return false;
+    }
+    let low = t.to_lowercase();
+    let media = low.contains("图片")
+        || low.contains("图像")
+        || low.contains("image")
+        || low.contains("photo")
+        || low.contains("screenshot");
+    let asking = low.contains("请提供")
+        || low.contains("未提供")
+        || low.contains("没有")
+        || low.contains("看不到")
+        || low.contains("provide")
+        || low.contains("upload")
+        || low.contains("attach")
+        || low.contains("send me")
+        || low.contains("share");
+    media && asking
+}
+
+/// Remember the output-token cap a model accepted, so the next request goes
+/// through first try instead of bouncing off a 400.
+fn persist_max_tokens(app: &AppHandle, n: u32) {
+    let st = app.state::<AppState>();
+    let mut cfg = st.cfg.lock().unwrap().clone();
+    if cfg.max_tokens == n {
+        return;
+    }
+    cfg.max_tokens = n;
+    match cfg.save(&st.config_dir) {
+        Ok(()) => {
+            *st.cfg.lock().unwrap() = cfg.clone();
+            dlog!("max_tokens clamped and saved as {n}");
+            let _ = app.emit("config:changed", cfg);
+        }
+        Err(e) => dlog!("could not save clamped max_tokens: {e}"),
     }
 }
 
@@ -1027,7 +1245,22 @@ fn finish_run(app: &AppHandle, result: &Result<providers::Translation, String>) 
     }
 }
 
+/// Errors raised by global-hotkey paths happen when nobody is looking at the
+/// window; a toast in a hidden window is the same as silence, so reveal it.
+fn notify_error(app: &AppHandle, msg: String) {
+    dlog!("error surfaced to UI: {msg}");
+    let _ = app.emit("translation:error", serde_json::json!({ "message": msg }));
+    if let Some(w) = app.get_webview_window("main") {
+        if !w.is_visible().unwrap_or(true) {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+    }
+}
+
 fn trigger_capture(app: &AppHandle) {
+    dlog!("capture triggered");
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let state = handle.state::<AppState>();
@@ -1035,14 +1268,14 @@ fn trigger_capture(app: &AppHandle) {
         let shot = match capture::capture(screen) {
             Ok(s) => s,
             Err(e) => {
-                let _ = handle.emit("translation:error", serde_json::json!({ "message": e }));
+                notify_error(&handle, format!("截图失败：{e}"));
                 return;
             }
         };
         let (monitor, scale) = (shot.monitor, shot.scale);
         *state.pending.0.lock().unwrap() = Some(shot);
         if let Err(e) = show_overlay(&handle, monitor, scale) {
-            let _ = handle.emit("translation:error", serde_json::json!({ "message": e }));
+            notify_error(&handle, e);
         }
     });
 }
@@ -1069,7 +1302,7 @@ fn trigger_repeat(app: &AppHandle) {
         let cropped = match capture::crop(&shot, x, y, w, h) {
             Ok(img) => img,
             Err(e) => {
-                let _ = handle.emit("translation:error", serde_json::json!({ "message": e }));
+                notify_error(&handle, format!("截图失败：{e}"));
                 return;
             }
         };
@@ -1315,6 +1548,7 @@ pub fn run() {
             test_connection,
             hotkey_status,
             reregister_hotkeys,
+            ui_log,
             offline_status,
             local_status,
             start_local_engine,

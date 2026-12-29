@@ -28,6 +28,19 @@ pub struct ShotInfo {
     pub scale: f64,
     /// last rectangle used on this monitor (CSS px), for pre-selection
     pub last_region: Option<[f64; 4]>,
+    /// where the pointer was when the shot was taken (CSS px on this monitor)
+    pub pointer: Option<[f64; 2]>,
+}
+
+/// Pointer position converted to the monitor's CSS pixels.
+pub fn pointer_in(monitor: Rect, scale: f64) -> Option<[f64; 2]> {
+    let (cx, cy) = cursor_pos();
+    let x = (cx - monitor.x) as f64 / scale;
+    let y = (cy - monitor.y) as f64 / scale;
+    if x < 0.0 || y < 0.0 || x > monitor.width as f64 / scale || y > monitor.height as f64 / scale {
+        return None;
+    }
+    Some([x, y])
 }
 
 fn cursor_pos() -> (i32, i32) {

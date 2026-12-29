@@ -704,9 +704,41 @@ button.chip:hover { background: var(--primary-soft); color: var(--primary-ink); 
 /* overlay (selection window) */
 /* ============================================================ overlay (区域框选) */
 .overlay-root {
-  position: fixed; inset: 0; cursor: crosshair; overflow: hidden;
+  position: fixed; inset: 0; overflow: hidden;
   background: #000;
   animation: overlay-in 160ms var(--ease-out) both;
+}
+/* Never rely on the OS pointer here: borderless full-screen webviews on some
+   machines/DPI setups don't paint it at all. We draw our own crosshair. */
+.overlay-root, .overlay-root * { cursor: none; }
+
+.overlay-cursor { position: fixed; left: 0; top: 0; width: 0; height: 0; pointer-events: none; z-index: 30; }
+/* solid blue guides with a dark halo: readable on white paper, dark IDEs and
+   colourful screenshots alike (difference-blending vanished on mid greys) */
+.overlay-cursor-h {
+  position: absolute; left: -50vw; width: 100vw; top: 0; height: 1px;
+  background: color-mix(in srgb, var(--primary) 88%, transparent);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35);
+}
+.overlay-cursor-v {
+  position: absolute; top: -50vh; height: 100vh; left: 0; width: 1px;
+  background: color-mix(in srgb, var(--primary) 88%, transparent);
+  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.35);
+}
+.overlay-cursor-dot {
+  position: absolute; left: -3.5px; top: -3.5px; width: 7px; height: 7px;
+  border-radius: 50%; background: #fff;
+  box-shadow: 0 0 0 1.5px var(--primary), 0 0 8px rgba(0, 0, 0, 0.55);
+}
+.overlay-cursor-pos {
+  position: absolute; left: 12px; top: 12px;
+  padding: 2px 7px; border-radius: 5px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #f5f6f7;
+  font: 500 10.5px/1.4 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.12);
 }
 .overlay-shot {
   position: absolute; inset: 0; width: 100%; height: 100%;
@@ -932,6 +964,18 @@ html:has(.popup-root), body:has(.popup-root), body:has(.popup-root) #root { back
 }
 @keyframes sheen { to { transform: translateX(100%); } }
 @keyframes ghost-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 0.95; } }
+
+/* transient hint inside the overlay (e.g. "drag first, then Enter") */
+.overlay-toast {
+  position: absolute; left: 50%; bottom: 96px; transform: translateX(-50%);
+  padding: 7px 14px; border-radius: 999px;
+  background: rgba(17, 20, 22, 0.86);
+  color: #f2f4f5; font-size: 12.5px; font-weight: 500;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(10px);
+  pointer-events: none; z-index: 40;
+  animation: toast-in 140ms var(--ease-out) both;
+}
 
 /* hotkey diagnostics */
 .hotkey-banner {

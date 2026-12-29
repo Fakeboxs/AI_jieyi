@@ -12,6 +12,51 @@ pub struct Translation {
     pub ttft_ms: u64,
     /// true when the user stopped the stream early
     pub cancelled: bool,
+    /// set when the provider rejected max_tokens and we retried with a smaller
+    /// value, so the caller can persist the working limit
+    pub clamped_max_tokens: Option<u32>,
+}
+
+/// Some models refuse an oversized `max_tokens` with a 400 such as
+/// `Range of max_tokens should be [1, 32768]`. Pull the bounds out of the message
+/// so we can retry once with a value the model accepts instead of just failing.
+pub fn clamp_max_tokens_from_error(body: &str, current: u32) -> Option<u32> {
+    let at = body.find("max_tokens")?;
+    let rest = &body[at..];
+    let lb = rest.find('[')?;
+    let rb = lb + 1 + rest[lb + 1..].find(']')?;
+    let inside = &rest[lb + 1..rb];
+    let mut parts = inside.split(',');
+    let lo: u32 = parts.next()?.trim().parse().ok()?;
+    let hi: u32 = parts.next()?.trim().parse().ok()?;
+    if hi == 0 {
+        return None;
+    }
+    let clamped = current.clamp(lo.max(1), hi);
+    if clamped == current {
+        None
+    } else {
+        Some(clamped)
+    }
+}
+
+/// Decide whether a failed request is worth retrying with a smaller output budget.
+/// Two shapes seen in the wild:
+///  * explicit: `Range of max_tokens should be [1, 32768]` (DashScope / qwen)
+///  * wrapped:  `400 {"error":{"message":"openai_error","type":"bad_response_status_code"}}`
+///    which is what New API returns when the upstream rejected an oversized budget
+///    and the original reason got swallowed.
+pub fn retry_max_tokens(status: u16, body: &str, current: u32) -> Option<u32> {
+    if status != 400 {
+        return None;
+    }
+    if let Some(n) = clamp_max_tokens_from_error(body, current) {
+        return Some(n);
+    }
+    if current > 8192 {
+        return Some(8192);
+    }
+    None
 }
 
 fn join_parts(parts: &Value) -> Option<String> {
@@ -362,9 +407,33 @@ pub async fn translate(
         .map_err(|e| format!("请求失败：{e}"))?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| format!("读取响应失败：{e}"))?;
-    if !status.is_success() {
+    let mut clamped = None;
+    let text = if status.is_success() {
+        text
+    } else if let Some(new_max) = retry_max_tokens(status.as_u16(), &text, cfg.max_tokens) {
+        // Model caps output tokens (qwen-plus: 32768). Retry once with its limit.
+        crate::dlog!(
+            "provider rejected max_tokens={} ({}); retrying with {}",
+            cfg.max_tokens,
+            status.as_u16(),
+            new_max
+        );
+        let mut cfg2 = cfg.clone();
+        cfg2.max_tokens = new_max;
+        let resp2 = build_request(client, &cfg2, images_b64, mime, user_text, false)?
+            .send()
+            .await
+            .map_err(|e| format!("请求失败：{e}"))?;
+        let status2 = resp2.status();
+        let text2 = resp2.text().await.map_err(|e| format!("读取响应失败：{e}"))?;
+        if !status2.is_success() {
+            return Err(api_error(status2, &text2));
+        }
+        clamped = Some(new_max);
+        text2
+    } else {
         return Err(api_error(status, &text));
-    }
+    };
     let body: Value = serde_json::from_str(&text).map_err(|e| format!("响应不是 JSON：{e}"))?;
     if let Some(err) = body.pointer("/error/message").and_then(|v| v.as_str()) {
         return Err(err.to_string());
@@ -375,6 +444,7 @@ pub async fn translate(
         elapsed_ms: started.elapsed().as_millis() as u64,
         ttft_ms: 0,
         cancelled: false,
+        clamped_max_tokens: clamped,
     })
 }
 
@@ -397,10 +467,34 @@ pub async fn translate_stream<F: FnMut(&str), G: FnMut(usize)>(
         .map_err(|e| format!("请求失败：{e}"))?;
 
     let status = resp.status();
-    if !status.is_success() {
+    let mut clamped = None;
+    let resp = if status.is_success() {
+        resp
+    } else {
         let body = resp.text().await.unwrap_or_default();
-        return Err(api_error(status, &body));
-    }
+        let Some(new_max) = retry_max_tokens(status.as_u16(), &body, cfg.max_tokens) else {
+            return Err(api_error(status, &body));
+        };
+        crate::dlog!(
+            "provider rejected max_tokens={} ({}); retrying stream with {}",
+            cfg.max_tokens,
+            status.as_u16(),
+            new_max
+        );
+        let mut cfg2 = cfg.clone();
+        cfg2.max_tokens = new_max;
+        let resp2 = build_request(client, &cfg2, images_b64, mime, user_text, true)?
+            .send()
+            .await
+            .map_err(|e| format!("请求失败：{e}"))?;
+        let status2 = resp2.status();
+        if !status2.is_success() {
+            let body2 = resp2.text().await.unwrap_or_default();
+            return Err(api_error(status2, &body2));
+        }
+        clamped = Some(new_max);
+        resp2
+    };
 
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
@@ -467,6 +561,7 @@ pub async fn translate_stream<F: FnMut(&str), G: FnMut(usize)>(
         elapsed_ms: started.elapsed().as_millis() as u64,
         ttft_ms,
         cancelled,
+        clamped_max_tokens: clamped,
     })
 }
 
@@ -489,14 +584,46 @@ pub async fn probe(client: &reqwest::Client, cfg: &Config) -> Result<String, Str
             .get(format!("{base}/models"))
             .header("authorization", format!("Bearer {}", cfg.api_key.trim())),
     };
-    let resp = req.send().await.map_err(|e| format!("连接失败：{e}"))?;
+    let probe_url = if cfg.provider == "anthropic" {
+        format!("{base}/v1/models")
+    } else if cfg.provider == "gemini" {
+        format!("{base}/models")
+    } else {
+        format!("{base}/models")
+    };
+    let resp = req.send().await.map_err(|e| {
+        // "error sending request" alone tells the user nothing; name the layer.
+        let hint = if e.is_timeout() {
+            "超时：网络太慢或被墙，试试换网络/代理"
+        } else if e.is_connect() {
+            "连不上：DNS 解析失败、端口被拒或代理设置有问题"
+        } else if e.is_body() || e.is_decode() {
+            "响应异常：服务端返回了非预期内容"
+        } else {
+            "传输层失败：TLS 握手/连接被中断"
+        };
+        format!("连接失败（{hint}）\n{e}\n地址：{probe_url}")
+    })?;
     let status = resp.status();
+    let code = status.as_u16();
     if status.is_success() {
         return Ok(format!("连接正常 · {}", cfg.model()));
     }
     let body = resp.text().await.unwrap_or_default();
-    if status.as_u16() == 404 || status.as_u16() == 405 {
+    if code == 404 || code == 405 {
         return Ok("端点可达（该服务未提供 /models 列表）".into());
+    }
+    if code == 401 || code == 403 {
+        return Err(format!(
+            "Key 被网关拒绝：检查这个 Key 是否输入完整、是否属于该站点、额度是否还在。{}",
+            api_error(status, &body)
+        ));
+    }
+    if code == 429 {
+        return Err(format!(
+            "被限流了：这个 Key 的额度或并发用完了，过一会儿再试。{}",
+            api_error(status, &body)
+        ));
     }
     Err(api_error(status, &body))
 }

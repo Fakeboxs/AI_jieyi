@@ -308,6 +308,8 @@ export interface ShotInfo {
   height: number;
   scale: number;
   last_region: [number, number, number, number] | null;
+  /** pointer position at capture time, in this monitor's CSS px */
+  pointer?: [number, number] | null;
 }
 
 /** Overlay pulls the frozen screenshot once it mounts (no event race). */
@@ -324,6 +326,16 @@ export async function onShotReady(cb: (shot: ShotReady) => void): Promise<() => 
 }
 
 /** Overlay → backend: translate one or more selected regions together. */
+/** Debug channel: writes into %APPDATA%\app.jieyi.desktop\jieyi.log */
+export async function uiLog(msg: string) {
+  if (!inTauri) return;
+  try {
+    await call<void>("ui_log", { msg });
+  } catch {
+    /* logging must never break the UI */
+  }
+}
+
 export async function translateRegions(rects: Rect[]) {
   if (!inTauri) return;
   await call<void>("translate_regions", { rects });
